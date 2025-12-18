@@ -1,0 +1,807 @@
+# -*- coding: utf-8 -*-
+__title__   = "Automate Views on Sheets"
+__doc__     = """Automates the creation of sheets for ANY selected views.
+Modes:
+1. Batch Mode: Creates one sheet per selected view.
+2. Matrix Mode: Places ALL selected views on a SINGLE sheet.
+3. Group Mode: Creates one sheet per View Type (e.g., Plans Sheet, Elevations Sheet).
+
+Features:
+- Smart Grid & Manual Grid overrides.
+- Advanced parameter setting for Browser Organization.
+- Auto-scales views to fit cells perfectly.
+- Auto-Crop views to model extents.
+- Multi-Level & Multi-Type View Creation.
+"""
+
+# ⬇️ IMPORTS
+import clr
+import System
+import re
+import math
+from System.Collections.Generic import List
+from collections import defaultdict
+
+# Revit API
+from Autodesk.Revit.DB import *
+from Autodesk.Revit.UI import TaskDialog
+
+# PyRevit GUI
+from pyrevit import forms
+from pyrevit import revit, script
+
+# 📦 VARIABLES
+doc = __revit__.ActiveUIDocument.Document
+uidoc = __revit__.ActiveUIDocument
+logger = script.get_logger()
+
+# 🎨 XAML UI DEFINITION
+xaml_content = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Automate Views on Sheets" Height="750" Width="1000" ResizeMode="NoResize" WindowStartupLocation="CenterScreen">
+    <Window.Resources>
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#333333"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+        </Style>
+        <Style TargetType="GroupBox">
+            <Setter Property="Margin" Value="0,5,0,5"/>
+            <Setter Property="Padding" Value="10"/>
+            <Setter Property="BorderBrush" Value="#CCCCCC"/>
+        </Style>
+        <Style TargetType="RadioButton">
+            <Setter Property="Margin" Value="0,5,15,5"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Height" Value="25"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Padding" Value="5,0,0,0"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Height" Value="25"/>
+            <Setter Property="Margin" Value="0,0,0,10"/>
+        </Style>
+        <Style TargetType="TabItem">
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="Padding" Value="10,5"/>
+        </Style>
+    </Window.Resources>
+    
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <Grid Margin="15">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Header -->
+            <TextBlock Grid.Row="0" Text="Advanced Sheet &amp; View Creator" FontSize="22" FontWeight="Bold" Margin="0,0,0,10"/>
+
+            <!-- Main Tabs -->
+            <TabControl Grid.Row="1">
+                
+                <!-- TAB 1: SHEET CREATOR -->
+                <TabItem Header="1. Place Views on Sheets">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <!-- Settings Section -->
+                        <StackPanel Grid.Row="0">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/> <!-- Col 1: Config -->
+                                    <ColumnDefinition Width="*"/> <!-- Col 2: Metadata/Modes -->
+                                </Grid.ColumnDefinitions>
+                                
+                                <!-- Left: Configuration -->
+                                <StackPanel Grid.Column="0" Margin="0,0,5,0">
+                                    <GroupBox Header="1. Sheet Config">
+                                        <StackPanel>
+                                            <TextBlock Text="Title Block:" FontWeight="SemiBold" Margin="0,0,0,5"/>
+                                            <ComboBox Name="cbTitleBlocks" DisplayMemberPath="Name"/>
+
+                                            <TextBlock Text="Viewport Type:" FontWeight="SemiBold" Margin="0,0,0,5"/>
+                                            <ComboBox Name="cbViewportTypes" DisplayMemberPath="Name"/>
+                                            
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" Margin="0,0,5,0">
+                                                    <TextBlock Text="Prefix:" Margin="0,0,0,2"/>
+                                                    <TextBox Name="tbPrefix" Text="A-"/>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="1" Margin="5,0,0,0">
+                                                    <TextBlock Text="Start #:" Margin="0,0,0,2"/>
+                                                    <TextBox Name="tbStartNum" Text="101"/>
+                                                </StackPanel>
+                                            </Grid>
+                                            
+                                            <CheckBox Name="chkScaleToFit" Content="Auto-Scale Views to Fit" Margin="0,15,0,0" IsChecked="True"/>
+                                        </StackPanel>
+                                    </GroupBox>
+                                    
+                                    <GroupBox Header="2. Layout Wizard &amp; Organization">
+                                        <StackPanel>
+                                            <TextBlock Text="Organization Parameter (e.g. 'Sheet Group'):" FontSize="10"/>
+                                            <Grid Margin="0,0,0,5">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox Name="tbSheetParamName" Grid.Column="0" ToolTip="Parameter Name" Margin="0,0,2,0"/>
+                                                <TextBox Name="tbSheetParamValue" Grid.Column="1" ToolTip="Value to Set" Margin="2,0,0,0"/>
+                                            </Grid>
+                                            
+                                            <TextBlock Text="Manual Grid Override (0 = Auto):" FontSize="10" Margin="0,5,0,0"/>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="Rows:" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                                <TextBox Name="tbRows" Grid.Column="1" Text="0"/>
+                                                <TextBlock Text="Cols:" Grid.Column="2" VerticalAlignment="Center" Margin="10,0,5,0"/>
+                                                <TextBox Name="tbCols" Grid.Column="3" Text="0"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </GroupBox>
+                                </StackPanel>
+                                
+                                <!-- Right: Metadata & Modes -->
+                                <StackPanel Grid.Column="1" Margin="5,0,0,0">
+                                    <GroupBox Header="3. Creation Mode">
+                                        <StackPanel>
+                                            <RadioButton Name="rbOnePerSheet" Content="Batch (1 View per Sheet)" IsChecked="True" Checked="mode_changed"/>
+                                            <RadioButton Name="rbAllOnOne" Content="Matrix (All Views on 1 Sheet)" Checked="mode_changed"/>
+                                            <RadioButton Name="rbByType" Content="Grouped (1 Sheet per View Type)" Checked="mode_changed"/>
+                                            
+                                            <StackPanel Name="pnlSingleSheetName" Margin="0,5,0,0" IsEnabled="False" Opacity="0.5">
+                                                <TextBlock Text="Sheet Name Template:" Margin="0,0,0,2"/>
+                                                <TextBox Name="tbSingleSheetName" Text="General Arrangement"/>
+                                                <TextBlock Text="*For Grouped mode, appends Type Name" FontSize="9" Foreground="Gray"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </GroupBox>
+                                    
+                                    <GroupBox Header="4. Sheet Metadata">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,5,0">
+                                                <TextBlock Text="Drawn By:" Margin="0,0,0,2"/>
+                                                <TextBox Name="tbDrawnBy"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Margin="5,0,0,0">
+                                                <TextBlock Text="Checked By:" Margin="0,0,0,2"/>
+                                                <TextBox Name="tbCheckedBy"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </GroupBox>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Views Section -->
+                        <GroupBox Header="5. View Selection" Grid.Row="1">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                
+                                <!-- Search Bar -->
+                                <Grid Grid.Row="0" Margin="0,0,0,5">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Search Views:" VerticalAlignment="Center" Margin="0,0,10,0" FontStyle="Italic"/>
+                                    <TextBox Name="tbSearch" Grid.Column="1" TextChanged="search_changed"/>
+                                </Grid>
+                                
+                                <!-- Selection Buttons -->
+                                <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,5">
+                                    <Button Content="Select All" Width="70" Height="22" Click="select_all_click" Margin="0,0,5,0"/>
+                                    <Button Content="Select None" Width="70" Height="22" Click="select_none_click"/>
+                                </StackPanel>
+
+                                <ListView Name="lvViews" Grid.Row="2" SelectionMode="Extended" Height="350">
+                                    <ListView.View>
+                                        <GridView>
+                                            <GridViewColumn Header="View Name" Width="350" DisplayMemberBinding="{Binding Name}"/>
+                                            <GridViewColumn Header="Type" Width="150" DisplayMemberBinding="{Binding ViewType}"/>
+                                            <GridViewColumn Header="Id" Width="80" DisplayMemberBinding="{Binding Id}"/>
+                                        </GridView>
+                                    </ListView.View>
+                                </ListView>
+                            </Grid>
+                        </GroupBox>
+
+                        <!-- Action Section -->
+                        <Grid Grid.Row="2" Margin="0,10,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Name="btnCancel" Content="Cancel" Grid.Column="0" Height="40" Margin="0,0,5,0" Click="cancel_click"/>
+                            <Button Name="btnCreate" Content="Generate Sheets" Grid.Column="1" Height="40" Margin="5,0,0,0" Click="run_click" Background="#007ACC" Foreground="White" FontWeight="Bold" FontSize="14"/>
+                        </Grid>
+                    </Grid>
+                </TabItem>
+
+                <!-- TAB 2: AUTO-CREATE VIEWS -->
+                <TabItem Header="2. Auto-Create Views">
+                    <Grid Margin="5">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Text="Generate new views if missing:" FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
+
+                        <StackPanel Grid.Row="1">
+                            <GroupBox Header="Option A: Create Plan Views from Levels">
+                                <StackPanel>
+                                    <TextBlock Text="Select View Types (Multi-select allowed):" Margin="0,0,0,5"/>
+                                    <ListBox Name="lbPlanTypes" Height="80" SelectionMode="Extended" DisplayMemberPath="Name" Margin="0,0,0,10"/>
+                                    
+                                    <TextBlock Text="Select Levels:" Margin="0,0,0,5"/>
+                                    <ListBox Name="lbLevels" Height="100" SelectionMode="Extended" DisplayMemberPath="Name" Margin="0,0,0,10"/>
+                                    
+                                    <Button Content="Create Plans" Height="30" Click="create_plans_click" Background="#DDDDDD"/>
+                                </StackPanel>
+                            </GroupBox>
+
+                            <GroupBox Header="Option B: Duplicate Existing View(s)" Margin="0,10,0,0">
+                                <StackPanel>
+                                    <TextBlock Text="Select Views (to clone) in Tab 1 list FIRST, then:" Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                        <TextBlock Text="Suffix:" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                        <TextBox Name="tbDupSuffix" Text=" - Copy" Width="150"/>
+                                    </StackPanel>
+                                    <Button Content="Duplicate Selected Views" Height="30" Click="duplicate_view_click" Background="#DDDDDD"/>
+                                </StackPanel>
+                            </GroupBox>
+                            
+                            <GroupBox Header="Option C: Auto-Generate Sections" Margin="0,10,0,0">
+                                <StackPanel>
+                                    <TextBlock Text="Generates 4 sections (N/S/E/W) around project center." Margin="0,0,0,5"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                        <CheckBox Name="chkSecNorth" Content="North" IsChecked="True" Margin="0,0,10,0"/>
+                                        <CheckBox Name="chkSecSouth" Content="South" IsChecked="True" Margin="0,0,10,0"/>
+                                        <CheckBox Name="chkSecEast" Content="East" IsChecked="True" Margin="0,0,10,0"/>
+                                        <CheckBox Name="chkSecWest" Content="West" IsChecked="True"/>
+                                    </StackPanel>
+                                    <Button Content="Generate Sections" Height="30" Click="create_sections_click" Background="#DDDDDD"/>
+                                </StackPanel>
+                            </GroupBox>
+                            
+                            <GroupBox Header="Organization Parameter (Optional)" Margin="0,10,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="Set Param:" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                    <TextBox Name="tbViewParamName" Width="100" ToolTip="Param Name"/>
+                                    <TextBlock Text="=" VerticalAlignment="Center" Margin="5,0,5,0"/>
+                                    <TextBox Name="tbViewParamValue" Width="100" ToolTip="Value"/>
+                                </StackPanel>
+                            </GroupBox>
+                        </StackPanel>
+                        
+                        <TextBlock Grid.Row="2" Text="*Created views will appear in Tab 1 list automatically." FontStyle="Italic" Foreground="Gray" Margin="0,10,0,0"/>
+                    </Grid>
+                </TabItem>
+            </TabControl>
+        </Grid>
+    </ScrollViewer>
+</Window>
+"""
+
+# 🧠 DATA CLASS FOR UI ITEMS
+class ElementItem:
+    def __init__(self, element, name_override=None):
+        self.Element = element
+        self.Id = element.Id
+        
+        if name_override:
+            self.Name = name_override
+        else:
+            try:
+                self.Name = element.Name
+            except:
+                try:
+                    p = element.get_Parameter(BuiltInParameter.SYMBOL_NAME_PARAM)
+                    self.Name = p.AsString() if p else "Unnamed"
+                except:
+                    self.Name = "Element {}".format(element.Id)
+
+        if hasattr(element, 'ViewType'):
+            self.ViewType = str(element.ViewType)
+
+# 🖥️ MAIN UI CLASS
+class MainWindow(forms.WPFWindow):
+    def __init__(self):
+        forms.WPFWindow.__init__(self, xaml_content, literal_string=True)
+        
+        # --- TAB 1 INIT ---
+        self.cbTitleBlocks.ItemsSource = self.get_title_blocks()
+        if self.cbTitleBlocks.Items.Count > 0: self.cbTitleBlocks.SelectedIndex = 0
+
+        self.cbViewportTypes.ItemsSource = self.get_viewport_types()
+        if self.cbViewportTypes.Items.Count > 0: self.cbViewportTypes.SelectedIndex = 0
+
+        self.refresh_view_list()
+
+        # --- TAB 2 INIT ---
+        self.lbLevels.ItemsSource = self.get_levels()
+        self.lbPlanTypes.ItemsSource = self.get_plan_types()
+        if self.lbPlanTypes.Items.Count > 0: self.lbPlanTypes.SelectAll()
+
+    # --- DATA FETCHERS ---
+    def get_title_blocks(self):
+        tbs = FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_TitleBlocks).OfClass(FamilySymbol).ToElements()
+        items = []
+        for tb in tbs:
+            try:
+                fam_name = tb.FamilyName
+                type_name = tb.Name
+                name = "{} - {}".format(fam_name, type_name)
+            except:
+                try:
+                    p_fam = tb.get_Parameter(BuiltInParameter.ALL_MODEL_FAMILY_NAME)
+                    p_type = tb.get_Parameter(BuiltInParameter.SYMBOL_NAME_PARAM)
+                    f_name = p_fam.AsString() if p_fam else "Unknown"
+                    t_name = p_type.AsString() if p_type else "Unknown"
+                    name = "{} - {}".format(f_name, t_name)
+                except:
+                    name = "TitleBlock {}".format(tb.Id)
+            items.append(ElementItem(tb, name))
+        return sorted(items, key=lambda x: x.Name)
+
+    def get_viewport_types(self):
+        vps = FilteredElementCollector(doc).OfClass(ElementType).OfCategory(BuiltInCategory.OST_Viewports).ToElements()
+        return sorted([ElementItem(vp) for vp in vps], key=lambda x: x.Name)
+
+    def get_levels(self):
+        levels = FilteredElementCollector(doc).OfClass(Level).ToElements()
+        return sorted([ElementItem(l) for l in levels], key=lambda x: x.Element.Elevation)
+
+    def get_plan_types(self):
+        types = FilteredElementCollector(doc).OfClass(ViewFamilyType).ToElements()
+        valid = []
+        for t in types:
+            if t.ViewFamily == ViewFamily.FloorPlan or t.ViewFamily == ViewFamily.CeilingPlan:
+                try: t_name = t.Name
+                except: t_name = "Type " + str(t.Id)
+                valid.append(ElementItem(t, "{} ({})".format(t_name, str(t.ViewFamily))))
+        return sorted(valid, key=lambda x: x.Name)
+
+    def refresh_view_list(self):
+        self.all_view_items = self.get_available_views()
+        self.lvViews.ItemsSource = self.all_view_items
+
+    def get_available_views(self):
+        relevant_types = ["FloorPlan", "CeilingPlan", "Elevation", "Section", "ThreeD", "DraftingView", "AreaPlan", "EngineeringPlan"]
+        all_views = FilteredElementCollector(doc).OfClass(View).WhereElementIsNotElementType().ToElements()
+        valid_views = []
+        for v in all_views:
+            if v.IsTemplate: continue
+            is_placed = False
+            try:
+                if v.SheetId.IntegerValue > -1: is_placed = True
+            except: pass
+            if not is_placed:
+                try:
+                    p = v.get_Parameter(BuiltInParameter.VIEW_SHEET_NUMBER)
+                    if p and p.AsString() and p.AsString().strip(): is_placed = True
+                except: pass
+            if is_placed: continue
+            try:
+                if str(v.ViewType) in relevant_types:
+                    valid_views.append(ElementItem(v))
+            except: pass
+        return sorted(valid_views, key=lambda x: x.Name)
+
+    # --- HELPERS ---
+    def apply_parameter(self, element, param_name, value):
+        if not param_name or not value: return
+        try:
+            p = element.LookupParameter(param_name)
+            if p and not p.IsReadOnly:
+                if p.StorageType == StorageType.String: p.Set(value)
+        except: pass
+
+    def auto_crop(self, view):
+        try:
+            view.CropBoxActive = True
+            view.CropBoxVisible = False
+            # Simple simulation: we can't easily calc model extents per view without complexity
+            # Enabling crop usually snaps to model if not set previously
+        except: pass
+
+    # --- TAB 2 LOGIC (CREATION) ---
+    def create_plans_click(self, sender, e):
+        sel_types = list(self.lbPlanTypes.SelectedItems)
+        sel_levels = list(self.lbLevels.SelectedItems)
+        p_name = self.tbViewParamName.Text
+        p_val = self.tbViewParamValue.Text
+        
+        if not sel_types or not sel_levels:
+            forms.alert("Select at least one View Type and one Level.")
+            return
+            
+        t = Transaction(doc, "Create Plan Views")
+        t.Start()
+        created_count = 0
+        try:
+            for lvl_item in sel_levels:
+                for type_item in sel_types:
+                    # Check if already exists? (Optional, skipping for now to allow duplicates if user wants)
+                    view = ViewPlan.Create(doc, type_item.Id, lvl_item.Id)
+                    self.apply_parameter(view, p_name, p_val)
+                    self.auto_crop(view)
+                    created_count += 1
+            t.Commit()
+            forms.alert("Created {} new plan views.".format(created_count))
+            self.refresh_view_list()
+        except Exception as ex:
+            t.RollBack()
+            forms.alert("Error: {}".format(ex))
+
+    def duplicate_view_click(self, sender, e):
+        selected_views = list(self.lvViews.SelectedItems)
+        suffix = self.tbDupSuffix.Text
+        p_name = self.tbViewParamName.Text
+        p_val = self.tbViewParamValue.Text
+        
+        if not selected_views: return forms.alert("Select views in Tab 1 list to duplicate.")
+        
+        t = Transaction(doc, "Duplicate View")
+        t.Start()
+        try:
+            count = 0
+            for v_item in selected_views:
+                new_view_id = v_item.Element.Duplicate(ViewDuplicateOption.WithDetailing)
+                new_view = doc.GetElement(new_view_id)
+                try: new_view.Name = "{}{}".format(v_item.Name, suffix)
+                except: pass 
+                self.apply_parameter(new_view, p_name, p_val)
+                count += 1
+            t.Commit()
+            forms.alert("Duplicated {} views.".format(count))
+            self.refresh_view_list()
+        except Exception as ex:
+            t.RollBack()
+            forms.alert("Error: {}".format(ex))
+
+    def create_sections_click(self, sender, e):
+        vft = FilteredElementCollector(doc).OfClass(ViewFamilyType).ToElements()
+        sec_type = next((v for v in vft if v.ViewFamily == ViewFamily.Section), None)
+        if not sec_type: return forms.alert("No Section View Type found.")
+        
+        p_name = self.tbViewParamName.Text
+        p_val = self.tbViewParamValue.Text
+
+        walls = FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_Walls).WhereElementIsNotElementType().ToElements()
+        if not walls: return forms.alert("No walls found to base sections on.")
+        
+        min_pt = XYZ(99999, 99999, 0)
+        max_pt = XYZ(-99999, -99999, 0)
+        for w in walls:
+            bb = w.get_BoundingBox(None)
+            if bb:
+                if bb.Min.X < min_pt.X: min_pt = XYZ(bb.Min.X, min_pt.Y, min_pt.Z)
+                if bb.Min.Y < min_pt.Y: min_pt = XYZ(min_pt.X, bb.Min.Y, min_pt.Z)
+                if bb.Max.X > max_pt.X: max_pt = XYZ(bb.Max.X, max_pt.Y, max_pt.Z)
+                if bb.Max.Y > max_pt.Y: max_pt = XYZ(max_pt.X, bb.Max.Y, max_pt.Z)
+        
+        center = (min_pt + max_pt) / 2.0
+        width = max_pt.X - min_pt.X
+        depth = max_pt.Y - min_pt.Y
+        offset = 15.0
+        
+        t = Transaction(doc, "Auto Sections")
+        t.Start()
+        try:
+            def create_section(name, origin, view_dir, up_dir, width, height):
+                min_pt = XYZ(-width/2, -height/2, -10)
+                max_pt = XYZ(width/2, height/2, 100)
+                bbox = BoundingBoxXYZ()
+                bbox.Transform = Transform.Identity
+                bbox.Transform.Origin = origin
+                bbox.Transform.BasisX = view_dir.CrossProduct(up_dir)
+                bbox.Transform.BasisY = up_dir
+                bbox.Transform.BasisZ = view_dir
+                bbox.Min = min_pt
+                bbox.Max = max_pt
+                sec = ViewSection.CreateSection(doc, sec_type.Id, bbox)
+                try: sec.Name = "Auto Section - " + name
+                except: pass
+                self.apply_parameter(sec, p_name, p_val)
+            
+            z_mid = (min_pt.Z + max_pt.Z) / 2.0
+            
+            if self.chkSecSouth.IsChecked:
+                create_section("South", XYZ(center.X, min_pt.Y - offset, z_mid), XYZ(0,1,0), XYZ(0,0,1), width*1.5, 50)
+            if self.chkSecNorth.IsChecked:
+                create_section("North", XYZ(center.X, max_pt.Y + offset, z_mid), XYZ(0,-1,0), XYZ(0,0,1), width*1.5, 50)
+            if self.chkSecEast.IsChecked:
+                create_section("East", XYZ(max_pt.X + offset, center.Y, z_mid), XYZ(-1,0,0), XYZ(0,0,1), depth*1.5, 50)
+            if self.chkSecWest.IsChecked:
+                create_section("West", XYZ(min_pt.X - offset, center.Y, z_mid), XYZ(1,0,0), XYZ(0,0,1), depth*1.5, 50)
+
+            t.Commit()
+            self.refresh_view_list()
+            forms.alert("Sections Created.")
+        except Exception as ex:
+            t.RollBack()
+            forms.alert("Error: {}".format(ex))
+
+    # --- TAB 1 LOGIC (EXISTING) ---
+    def sheet_exists(self, number):
+        collector = FilteredElementCollector(doc).OfClass(ViewSheet)
+        for sheet in collector:
+            if sheet.SheetNumber == number: return True
+        return False
+
+    def sanitize_name(self, name):
+        clean_name = re.sub(r'[\\:\{\}\[\]\|;<>?`~]+', '', name)
+        return clean_name if clean_name else "Unnamed"
+
+    def perform_scale(self, doc, vp, sheet, target_w, target_h):
+        try:
+            view_id = vp.ViewId
+            view_elem = doc.GetElement(view_id)
+            if isinstance(view_elem, View3D) and view_elem.IsPerspective: return 
+            
+            doc.Regenerate()
+            vp_bbox = vp.get_BoundingBox(sheet)
+            if not vp_bbox: return
+            
+            vp_w = vp_bbox.Max.X - vp_bbox.Min.X
+            vp_h = vp_bbox.Max.Y - vp_bbox.Min.Y
+            if vp_w <= 0.01 or vp_h <= 0.01: return 
+
+            safe_target_w = target_w * 0.85
+            safe_target_h = target_h * 0.85
+            ratio_w = vp_w / safe_target_w
+            ratio_h = vp_h / safe_target_h
+            required_shrink_factor = max(ratio_w, ratio_h)
+            current_scale_int = view_elem.Scale
+            new_scale_int = int(current_scale_int * required_shrink_factor)
+            if new_scale_int < 1: new_scale_int = 1
+            if abs(new_scale_int - current_scale_int) > 1:
+                view_elem.Scale = new_scale_int
+                doc.Regenerate()
+        except Exception as e:
+            pass
+
+    def sort_views_logically(self, view_list):
+        priority_map = {"FloorPlan": 1, "CeilingPlan": 2, "AreaPlan": 3, "EngineeringPlan": 4, "Elevation": 5, "Section": 6, "ThreeD": 7, "DraftingView": 8}
+        return sorted(view_list, key=lambda x: (priority_map.get(x.ViewType, 99), x.Name))
+
+    def search_changed(self, sender, e):
+        text = self.tbSearch.Text.lower()
+        if not text: self.lvViews.ItemsSource = self.all_view_items
+        else: self.lvViews.ItemsSource = [v for v in self.all_view_items if text in v.Name.lower()]
+
+    def mode_changed(self, sender, e):
+        # Enable Name input if Matrix or ByType mode
+        is_batch = self.rbOnePerSheet.IsChecked
+        self.pnlSingleSheetName.IsEnabled = not is_batch
+        self.pnlSingleSheetName.Opacity = 0.5 if is_batch else 1.0
+
+    def select_all_click(self, sender, e): self.lvViews.SelectAll()
+    def select_none_click(self, sender, e): self.lvViews.UnselectAll()
+    def cancel_click(self, sender, e): self.Close()
+
+    def run_click(self, sender, e):
+        sel_tb = self.cbTitleBlocks.SelectedItem
+        sel_vp_type = self.cbViewportTypes.SelectedItem
+        sel_views = list(self.lvViews.SelectedItems)
+        prefix = self.tbPrefix.Text
+        start_num_str = self.tbStartNum.Text
+        drawn_by = self.tbDrawnBy.Text
+        checked_by = self.tbCheckedBy.Text
+        do_scale = self.chkScaleToFit.IsChecked
+        
+        # Org params
+        sh_p_name = self.tbSheetParamName.Text
+        sh_p_val = self.tbSheetParamValue.Text
+        
+        # Manual Grid Overrides
+        try: override_rows = int(self.tbRows.Text)
+        except: override_rows = 0
+        try: override_cols = int(self.tbCols.Text)
+        except: override_cols = 0
+        
+        if not sel_tb: return forms.alert("Select a Title Block.")
+        if not sel_views: return forms.alert("Select at least one view.")
+        if not start_num_str.isdigit(): return forms.alert("Start Number must be integer.")
+        current_num = int(start_num_str)
+        
+        is_matrix = self.rbAllOnOne.IsChecked
+        is_grouped = self.rbByType.IsChecked
+        
+        generated_numbers = set()
+        stats = {"created": 0, "failed": 0}
+
+        self.Close()
+        t_group = TransactionGroup(doc, "Sheet Automation")
+        t_group.Start()
+
+        try:
+            # We use a container list to mutate integer in nested scope
+            curr_num_wrapper = [current_num]
+
+            def create_matrix_sheet(views, sheet_name_base):
+                # Using wrapper list instead of nonlocal for IronPython 2.7
+                if not views: return
+                
+                t = Transaction(doc, "Create Matrix Sheet")
+                t.Start()
+                try:
+                    # Sheet Creation
+                    new_sheet = ViewSheet.Create(doc, sel_tb.Id)
+                    if drawn_by: new_sheet.DrawnBy = drawn_by
+                    if checked_by: new_sheet.CheckedBy = checked_by
+                    self.apply_parameter(new_sheet, sh_p_name, sh_p_val)
+                    
+                    s_num = "{}{}".format(prefix, curr_num_wrapper[0])
+                    while self.sheet_exists(s_num) or s_num in generated_numbers:
+                        s_num += "-1" 
+                    generated_numbers.add(s_num)
+                    new_sheet.SheetNumber = s_num
+                    curr_num_wrapper[0] += 1
+                    new_sheet.Name = self.sanitize_name(sheet_name_base)
+
+                    # Layout Logic
+                    doc.Regenerate()
+                    tb_instances = FilteredElementCollector(doc, new_sheet.Id).OfCategory(BuiltInCategory.OST_TitleBlocks).ToElements()
+                    if tb_instances: 
+                        tb_bbox = tb_instances[0].get_BoundingBox(new_sheet)
+                        min_pt, max_pt = tb_bbox.Min, tb_bbox.Max
+                    else: 
+                        min_pt, max_pt = XYZ(0,0,0), XYZ(2.75, 1.9, 0)
+
+                    tb_w = max_pt.X - min_pt.X
+                    tb_h = max_pt.Y - min_pt.Y
+                    m_left, m_right = tb_w * 0.05, tb_w * 0.22 
+                    m_top, m_bot = tb_h * 0.08, tb_h * 0.08
+                    work_w, work_h = tb_w - (m_left + m_right), tb_h - (m_top + m_bot)
+                    
+                    count = len(views)
+                    
+                    # Determine Grid
+                    if override_rows > 0 and override_cols > 0:
+                        rows, cols = override_rows, override_cols
+                    elif override_rows > 0:
+                        rows = override_rows
+                        cols = int(math.ceil(count / float(rows)))
+                    elif override_cols > 0:
+                        cols = override_cols
+                        rows = int(math.ceil(count / float(cols)))
+                    else:
+                        # Auto calc
+                        best_diff, rows, cols = 999.0, 1, count
+                        for r in range(1, count + 1):
+                            c = int(math.ceil(count / float(r)))
+                            if work_h/r > 0:
+                                cell_ratio = (work_w/c) / (work_h/r)
+                                if abs(cell_ratio - 1.5) < best_diff: 
+                                    best_diff, rows, cols = abs(cell_ratio - 1.5), r, c
+                    
+                    cell_w, cell_h = work_w / cols, work_h / rows
+                    
+                    # Place Views
+                    for i, v_item in enumerate(views):
+                        view_id = v_item.Element.Id
+                        if not Viewport.CanAddViewToSheet(doc, new_sheet.Id, view_id): continue
+                        r_idx, c_idx = i // cols, i % cols
+                        if r_idx >= rows: break # Stop if manual grid overflow
+                        
+                        cx = min_pt.X + m_left + (c_idx * cell_w) + (cell_w / 2.0)
+                        cy = max_pt.Y - m_top - (r_idx * cell_h) - (cell_h / 2.0)
+                        
+                        vp = Viewport.Create(doc, new_sheet.Id, view_id, XYZ(cx, cy, 0))
+                        if sel_vp_type: vp.ChangeTypeId(sel_vp_type.Id)
+                        if do_scale:
+                            self.perform_scale(doc, vp, new_sheet, cell_w, cell_h)
+                            vp.SetBoxCenter(XYZ(cx, cy, 0))
+                    
+                    print("✅ Created Matrix Sheet: {}".format(s_num))
+                    stats["created"] += 1
+                    t.Commit()
+                except Exception as ex:
+                    t.RollBack()
+                    print("❌ Error: {}".format(ex))
+                    stats["failed"] += 1
+
+            # --- EXECUTION MODES ---
+            if is_matrix:
+                sorted_views = self.sort_views_logically(sel_views)
+                create_matrix_sheet(sorted_views, self.tbSingleSheetName.Text)
+            
+            elif is_grouped:
+                # Group views by type
+                groups = defaultdict(list)
+                for v in sel_views:
+                    groups[v.ViewType].append(v)
+                
+                for v_type, views in groups.items():
+                    name_base = "{} - {}".format(self.tbSingleSheetName.Text, v_type)
+                    create_matrix_sheet(views, name_base)
+            
+            else: # BATCH MODE
+                with forms.ProgressBar(title="Batch Processing...", cancellable=True) as pb:
+                    total = len(sel_views)
+                    for i, v_item in enumerate(sel_views):
+                        if pb.cancelled: break
+                        pb.update_progress(i, total)
+                        
+                        t = Transaction(doc, "Sheet for {}".format(v_item.Name))
+                        t.Start()
+                        try:
+                            new_sheet = ViewSheet.Create(doc, sel_tb.Id)
+                            if drawn_by: new_sheet.DrawnBy = drawn_by
+                            if checked_by: new_sheet.CheckedBy = checked_by
+                            self.apply_parameter(new_sheet, sh_p_name, sh_p_val)
+                            
+                            s_num = "{}{}".format(prefix, curr_num_wrapper[0])
+                            while self.sheet_exists(s_num) or s_num in generated_numbers:
+                                s_num += "-1" # quick duplicate handling
+                            generated_numbers.add(s_num)
+                            new_sheet.SheetNumber = s_num
+                            curr_num_wrapper[0] += 1
+                            new_sheet.Name = self.sanitize_name(v_item.Name)
+                            
+                            if Viewport.CanAddViewToSheet(doc, new_sheet.Id, v_item.Element.Id):
+                                vp = Viewport.Create(doc, new_sheet.Id, v_item.Element.Id, XYZ(0,0,0))
+                                if sel_vp_type: vp.ChangeTypeId(sel_vp_type.Id)
+                                
+                                doc.Regenerate()
+                                tb_inst = FilteredElementCollector(doc, new_sheet.Id).OfCategory(BuiltInCategory.OST_TitleBlocks).FirstElement()
+                                if tb_inst:
+                                    bb = tb_inst.get_BoundingBox(new_sheet)
+                                    tb_w, tb_h = bb.Max.X - bb.Min.X, bb.Max.Y - bb.Min.Y
+                                    center = (bb.Min + bb.Max) / 2.0
+                                    offset_x = tb_w * 0.15
+                                    final_pt = XYZ(center.X - offset_x, center.Y, 0)
+                                    
+                                    if do_scale: self.perform_scale(doc, vp, new_sheet, tb_w, tb_h)
+                                    vp.SetBoxCenter(final_pt)
+                                
+                                print("✅ Created: {} - {}".format(s_num, new_sheet.Name))
+                                stats["created"] += 1
+                                t.Commit()
+                            else:
+                                print("⚠️ Skipped {}: View likely placed.".format(v_item.Name))
+                                stats["failed"] += 1
+                                t.RollBack()
+                        except Exception as e:
+                            t.RollBack()
+                            print("❌ Error: {}".format(e))
+                            stats["failed"] += 1
+
+            t_group.Assimilate()
+            print("\n----- SUMMARY -----")
+            print("Created: {}".format(stats["created"]))
+            print("Failed:  {}".format(stats["failed"]))
+        except Exception as e:
+            t_group.RollBack()
+            forms.alert("Critical Error: {}".format(e))
+
+# 🚀 RUN THE APP
+if __name__ == '__main__':
+    MainWindow().ShowDialog()

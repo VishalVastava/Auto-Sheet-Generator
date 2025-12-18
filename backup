@@ -1,0 +1,439 @@
+# -*- coding: utf-8 -*-
+__title__   = "Automate Views on Sheets"
+__doc__     = """Automates the creation of sheets for ANY selected views.
+- Scans project for views not yet on sheets.
+- Creates one sheet per selected view.
+- Sets Sheet Name to match View Name.
+- Automatically centers the view on the sheet (adjusted left).
+- Optional: Scales view to fit the Title Block (skips Perspectives).
+"""
+
+# ⬇️ IMPORTS
+import clr
+import System
+import re # Added for string sanitization
+from System.Collections.Generic import List
+from collections import defaultdict
+
+# Revit API
+from Autodesk.Revit.DB import *
+from Autodesk.Revit.UI import TaskDialog
+
+# PyRevit GUI
+from pyrevit import forms
+from pyrevit import revit, script
+
+# 📦 VARIABLES
+doc = __revit__.ActiveUIDocument.Document
+uidoc = __revit__.ActiveUIDocument
+logger = script.get_logger()
+
+# 🎨 XAML UI DEFINITION
+xaml_content = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Automate Views on Sheets" Height="700" Width="800" ResizeMode="CanResizeWithGrip" WindowStartupLocation="CenterScreen" MinHeight="500" MinWidth="600">
+    <Window.Resources>
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#333333"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+        </Style>
+        <Style TargetType="GroupBox">
+            <Setter Property="Margin" Value="0,5,0,5"/>
+            <Setter Property="Padding" Value="10"/>
+        </Style>
+    </Window.Resources>
+    
+    <Grid Margin="15">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <TextBlock Grid.Row="0" Text="Batch Create Sheets from Views" FontSize="20" FontWeight="Bold" Margin="0,0,0,10"/>
+
+        <!-- Settings Section -->
+        <StackPanel Grid.Row="1">
+            <GroupBox Header="1. Sheet Configuration">
+                <StackPanel>
+                    <TextBlock Text="Select Title Block:" FontWeight="SemiBold" Margin="0,0,0,5"/>
+                    <ComboBox Name="cbTitleBlocks" Height="25" Margin="0,0,0,10" DisplayMemberPath="Name"/>
+                    
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,5,0">
+                            <TextBlock Text="Sheet Number Prefix:" Margin="0,0,0,2"/>
+                            <TextBox Name="tbPrefix" Height="25" Text="A-" VerticalContentAlignment="Center" Padding="5,0,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Margin="5,0,0,0">
+                            <TextBlock Text="Start Number:" Margin="0,0,0,2"/>
+                            <TextBox Name="tbStartNum" Height="25" Text="101" VerticalContentAlignment="Center" Padding="5,0,0,0"/>
+                        </StackPanel>
+                    </Grid>
+                    
+                    <CheckBox Name="chkScaleToFit" Content="Scale View to Fit Sheet (approx. 75% fill)" Margin="0,15,0,0" IsChecked="True"/>
+                </StackPanel>
+            </GroupBox>
+        </StackPanel>
+
+        <!-- Views Section -->
+        <GroupBox Header="2. Available Views (Not on Sheet)" Grid.Row="2">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                
+                <TextBlock Grid.Row="0" Text="Select views to create sheets for (1 View = 1 Sheet):" Margin="0,0,0,5" FontStyle="Italic"/>
+                
+                <!-- Selection Buttons -->
+                <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,5">
+                    <Button Content="Select All" Width="70" Height="22" Click="select_all_click" Margin="0,0,5,0"/>
+                    <Button Content="Select None" Width="70" Height="22" Click="select_none_click"/>
+                </StackPanel>
+
+                <ListView Name="lvViews" Grid.Row="2" SelectionMode="Extended">
+                    <ListView.View>
+                        <GridView>
+                            <GridViewColumn Header="View Name" Width="350" DisplayMemberBinding="{Binding Name}"/>
+                            <GridViewColumn Header="Type" Width="150" DisplayMemberBinding="{Binding ViewType}"/>
+                            <GridViewColumn Header="Id" Width="80" DisplayMemberBinding="{Binding Id}"/>
+                        </GridView>
+                    </ListView.View>
+                </ListView>
+            </Grid>
+        </GroupBox>
+
+        <!-- Action Section -->
+        <Grid Grid.Row="3" Margin="0,10,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Button Name="btnCancel" Content="Cancel" Grid.Column="0" Height="35" Margin="0,0,5,0" Click="cancel_click"/>
+            <Button Name="btnCreate" Content="Create Sheets" Grid.Column="1" Height="35" Margin="5,0,0,0" Click="run_click" Background="#007ACC" Foreground="White" FontWeight="Bold"/>
+        </Grid>
+    </Grid>
+</Window>
+"""
+
+# 🧠 DATA CLASS FOR VIEWS
+class ViewItem:
+    def __init__(self, view):
+        self.Element = view
+        self.Name = view.Name
+        self.Id = view.Id.IntegerValue
+        self.ViewType = str(view.ViewType)
+
+# 🧠 WRAPPER FOR TITLE BLOCK DISPLAY
+class TitleBlockItem:
+    def __init__(self, element):
+        self.Element = element
+        self.Id = element.Id
+        self._name = self._get_name(element)
+
+    def _get_name(self, e):
+        # 🛡️ Bulletproof Name Retrieval
+        try:
+            # 1. Try optimal format: Family - Type
+            return "{} - {}".format(e.FamilyName, e.Name)
+        except:
+            try:
+                # 2. Try just Type Name
+                return e.Name
+            except:
+                try:
+                    # 3. Try Parameter (BuiltIn)
+                    # SYMBOL_NAME_PARAM often holds the Type Name
+                    p = e.get_Parameter(BuiltInParameter.SYMBOL_NAME_PARAM)
+                    if p and p.AsString():
+                        return p.AsString()
+                    
+                    # 4. Try Family Name Parameter
+                    p_fam = e.get_Parameter(BuiltInParameter.ALL_MODEL_FAMILY_NAME)
+                    if p_fam and p_fam.AsString():
+                        return p_fam.AsString()
+                except:
+                    pass
+        
+        # 5. Last Resort
+        return "TitleBlock (Id: {})".format(e.Id)
+
+    @property
+    def Name(self):
+        return self._name
+
+# 🖥️ MAIN UI CLASS
+class MainWindow(forms.WPFWindow):
+    def __init__(self):
+        forms.WPFWindow.__init__(self, xaml_content, literal_string=True)
+        
+        # 1. Populate Title Blocks
+        self.title_blocks = self.get_title_blocks()
+        self.cbTitleBlocks.ItemsSource = self.title_blocks
+        if self.title_blocks:
+            self.cbTitleBlocks.SelectedIndex = 0
+
+        # 2. Get Available Views
+        self.available_views = self.get_available_views()
+        self.lvViews.ItemsSource = self.available_views
+        
+        # Select all by default if list isn't huge
+        if len(self.available_views) < 50:
+            self.lvViews.SelectAll()
+
+    def get_title_blocks(self):
+        """Collects all Title Block types from the project."""
+        tbs = FilteredElementCollector(doc)\
+              .OfCategory(BuiltInCategory.OST_TitleBlocks)\
+              .OfClass(FamilySymbol)\
+              .ToElements()
+        return sorted([TitleBlockItem(tb) for tb in tbs], key=lambda x: x.Name)
+
+    def get_available_views(self):
+        """Scans project for placeable views not yet on sheets."""
+        # Define types using String names for reliable IronPython comparison
+        relevant_types = [
+            "FloorPlan",
+            "CeilingPlan",
+            "Elevation",
+            "Section",
+            "ThreeD",
+            "DraftingView",
+            "AreaPlan",
+            "EngineeringPlan"
+        ]
+
+        all_views = FilteredElementCollector(doc)\
+                    .OfClass(View)\
+                    .WhereElementIsNotElementType()\
+                    .ToElements()
+        
+        valid_views = []
+        for v in all_views:
+            # 1. Basic Check: Must not be a template
+            if v.IsTemplate: continue
+            
+            # 2. Check: Is it already on a sheet?
+            is_placed = False
+            
+            # Check A: SheetId Property (Most Reliable)
+            try:
+                # InvalidElementId is -1. If > -1, it refers to a real sheet.
+                if v.SheetId.IntegerValue > -1:
+                    is_placed = True
+            except:
+                pass
+            
+            # Check B: Parameter (Backup if Check A failed to determine/threw error)
+            # Only run this if we don't already know it's placed.
+            if not is_placed:
+                try:
+                    p = v.get_Parameter(BuiltInParameter.VIEW_SHEET_NUMBER)
+                    if p and p.AsString() and p.AsString().strip():
+                        is_placed = True
+                except:
+                    pass
+            
+            # If confirmed placed, skip it
+            if is_placed:
+                continue
+
+            # 3. Check Type (Using String conversion for safety)
+            try:
+                v_type_str = str(v.ViewType)
+                if v_type_str in relevant_types:
+                    valid_views.append(ViewItem(v))
+            except:
+                pass
+
+        return sorted(valid_views, key=lambda x: x.Name)
+
+    # --- UI Event Handlers ---
+    def select_all_click(self, sender, e):
+        self.lvViews.SelectAll()
+
+    def select_none_click(self, sender, e):
+        self.lvViews.UnselectAll()
+
+    def cancel_click(self, sender, e):
+        self.Close()
+
+    def run_click(self, sender, e):
+        """Main Execution Logic."""
+        
+        # 1. Validation
+        selected_tb_item = self.cbTitleBlocks.SelectedItem
+        selected_view_items = list(self.lvViews.SelectedItems)
+        prefix = self.tbPrefix.Text
+        do_scale = self.chkScaleToFit.IsChecked
+        
+        if not selected_tb_item:
+            forms.alert("Please select a Title Block.")
+            return
+        if not selected_view_items:
+            forms.alert("Please select at least one view.")
+            return
+            
+        start_num_str = self.tbStartNum.Text
+        if not start_num_str.isdigit():
+            forms.alert("Start Number must be an integer.")
+            return
+        current_num = int(start_num_str)
+
+        self.Close()
+
+        # 2. Execution
+        t_group = TransactionGroup(doc, "Batch Create Sheets")
+        t_group.Start()
+
+        try:
+            with forms.ProgressBar(title="Generating Sheets... ({value}/{max_value})", cancellable=True) as pb:
+                
+                total = len(selected_view_items)
+                
+                for i, v_item in enumerate(selected_view_items):
+                    if pb.cancelled: break
+                    pb.update_progress(i, total)
+                    
+                    # Transaction per sheet
+                    t = Transaction(doc, "Sheet for {}".format(v_item.Name))
+                    t.Start()
+                    
+                    try:
+                        # A. Create Sheet
+                        new_sheet = ViewSheet.Create(doc, selected_tb_item.Id)
+                        
+                        # B. Numbering
+                        sheet_num = "{}{}".format(prefix, current_num)
+                        
+                        # Handle duplicate numbers
+                        unique_num = sheet_num
+                        retry = 0
+                        while self.sheet_exists(unique_num):
+                            retry += 1
+                            unique_num = "{}-{}".format(sheet_num, retry)
+                        
+                        new_sheet.SheetNumber = unique_num
+                        
+                        # C. Naming (Clean Sanitization)
+                        # Remove prohibited characters: \ : { } [ ] | ; < > ? ` ~
+                        raw_name = v_item.Name
+                        clean_name = re.sub(r'[\\:\{\}\[\]\|;<>?`~]+', '', raw_name)
+                        if not clean_name: # Fallback if name becomes empty
+                            clean_name = "View_{}".format(unique_num)
+                            
+                        new_sheet.Name = clean_name
+                        
+                        # D. Place View
+                        # Check if placable
+                        view_id = v_item.Element.Id
+                        if Viewport.CanAddViewToSheet(doc, new_sheet.Id, view_id):
+                            
+                            # Initial generic placement
+                            placement_pt = XYZ(0, 0, 0) 
+                            
+                            # Create Viewport
+                            vp = Viewport.Create(doc, new_sheet.Id, view_id, placement_pt)
+                            
+                            # --- 🆕 Logic: Find TitleBlock Center & Size ---
+                            tblock_collector = FilteredElementCollector(doc, new_sheet.Id)\
+                                               .OfCategory(BuiltInCategory.OST_TitleBlocks)\
+                                               .ToElements()
+                            
+                            tblock_inst = None
+                            if tblock_collector:
+                                tblock_inst = tblock_collector[0]
+                                tb_bbox = tblock_inst.get_BoundingBox(new_sheet)
+                                if tb_bbox:
+                                    # Calculate center of the titleblock
+                                    center = (tb_bbox.Min + tb_bbox.Max) / 2.0
+                                    
+                                    # 🆕 Shift Calculation: Shift left by 7.5% of sheet width
+                                    # to avoid title block text area on the right
+                                    tb_width = tb_bbox.Max.X - tb_bbox.Min.X
+                                    offset_x = tb_width * 0.075 
+                                    
+                                    placement_pt = XYZ(center.X - offset_x, center.Y, 0)
+                                    
+                                    # --- 📏 Auto-Scale Logic ---
+                                    if do_scale:
+                                        view_elem = doc.GetElement(view_id)
+                                        
+                                        # 🛡️ Skip if view cannot be scaled (e.g. Perspective 3D)
+                                        can_scale_view = True
+                                        if isinstance(view_elem, View3D) and view_elem.IsPerspective:
+                                            can_scale_view = False
+                                        
+                                        if can_scale_view:
+                                            # Force regeneration to get accurate Viewport BBox
+                                            doc.Regenerate()
+                                            
+                                            vp_bbox = vp.get_BoundingBox(new_sheet)
+                                            if vp_bbox:
+                                                vp_w = vp_bbox.Max.X - vp_bbox.Min.X
+                                                vp_h = vp_bbox.Max.Y - vp_bbox.Min.Y
+                                                tb_w = tb_bbox.Max.X - tb_bbox.Min.X
+                                                tb_h = tb_bbox.Max.Y - tb_bbox.Min.Y
+                                                
+                                                if vp_w > 0 and vp_h > 0 and tb_w > 0 and tb_h > 0:
+                                                    # Calculate ratios
+                                                    ratio_w = vp_w / tb_w
+                                                    ratio_h = vp_h / tb_h
+                                                    current_fill = max(ratio_w, ratio_h)
+                                                    
+                                                    target_fill = 0.75 # Aim to fill 75% of the shortest dimension
+                                                    
+                                                    # Calculate New Scale Integer
+                                                    current_scale_int = view_elem.Scale
+                                                    new_scale_int = int(current_scale_int * (current_fill / target_fill))
+                                                    
+                                                    # Safety clamps
+                                                    if new_scale_int < 1: new_scale_int = 1
+                                                    
+                                                    # Apply
+                                                    if new_scale_int != current_scale_int:
+                                                        try:
+                                                            view_elem.Scale = new_scale_int
+                                                            doc.Regenerate() # Refresh geometry after scale change
+                                                        except Exception:
+                                                            # Gracefully fail scaling if API blocks it unexpectedly
+                                                            pass
+
+                            # Final Center Placement (Post-Scaling)
+                            vp.SetBoxCenter(placement_pt)
+
+                            print("✅ Created: {} - {}".format(unique_num, clean_name))
+                            current_num += 1
+                            t.Commit()
+                        else:
+                            print("⚠️ Skipped: {} (Cannot place - likely already on sheet)".format(v_item.Name))
+                            t.RollBack()
+
+                    except Exception as e:
+                        print("❌ Error on {}: {}".format(v_item.Name, e))
+                        t.RollBack()
+
+            t_group.Assimilate()
+            
+        except Exception as e:
+            t_group.RollBack()
+            forms.alert("Critical Error: {}".format(e))
+
+    def sheet_exists(self, number):
+        collector = FilteredElementCollector(doc).OfClass(ViewSheet)
+        for sheet in collector:
+            if sheet.SheetNumber == number:
+                return True
+        return False
+
+# 🚀 RUN THE APP
+if __name__ == '__main__':
+    MainWindow().ShowDialog()
